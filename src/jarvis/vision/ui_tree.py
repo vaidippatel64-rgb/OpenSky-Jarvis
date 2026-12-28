@@ -98,6 +98,8 @@ class UIElementMatch:
     height: int
     window_title: str
     score: float = 1.0
+    control_id: str = ""
+    state: bool | None = None
 
 
 def _ensure_dpi_awareness() -> None:
@@ -511,6 +513,22 @@ def get_active_browser_url() -> tuple[str, str] | None:
 class UIElementLocator:
     """Thread-safe Windows UI Automation element finder returning normalized 0..1000 coords."""
 
+    def __init__(
+        self,
+        *,
+        oop_client: Any = None,
+        use_out_of_process: bool = True,
+    ) -> None:
+        self._use_out_of_process = bool(use_out_of_process)
+        if oop_client is not None:
+            self._oop_client = oop_client
+        elif self._use_out_of_process:
+            from jarvis.vision.uia_helper import OutOfProcessUIAClient
+
+            self._oop_client = OutOfProcessUIAClient()
+        else:
+            self._oop_client = None
+
     def find_elements(
         self,
         query: str = "",
@@ -524,6 +542,26 @@ class UIElementLocator:
         region_y_min: int | None = None,
         region_y_max: int | None = None,
     ) -> list[UIElementMatch]:
+        if self._use_out_of_process and self._oop_client is not None:
+            try:
+                if self._oop_client.is_available():
+                    _win_id, oop_matches = self._oop_client.snapshot(window=window)
+                    if oop_matches:
+                        filtered = [
+                            m
+                            for m in oop_matches
+                            if _passes_region(m, region_x_min, region_x_max, region_y_min, region_y_max)
+                        ]
+                        ranked = rank_ui_elements(
+                            filtered,
+                            query=query,
+                            control_type=control_type,
+                            max_results=max_results,
+                        )
+                        if ranked:
+                            return ranked
+            except Exception as exc:
+                logger.debug("Out-of-process UIA failed; falling back to in-process COM (%s).", exc)
         if sys.platform != "win32":
             return []
         try:

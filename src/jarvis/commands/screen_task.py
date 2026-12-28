@@ -32,6 +32,7 @@ class DoScreenTaskPlugin(CommandPlugin):
             parameters={
                 "goal": "Clear description of the end goal to accomplish on screen.",
                 "max_steps": "Integer maximum observe-act-verify steps (1-8, default 6).",
+                "mode": "'drive' (default, executes actions) or 'guide' (draws annotations only, never clicks).",
                 "confirmed": "Boolean; set true ONLY after user verbally confirms a sensitive step.",
             },
             examples=["compare top 3 phones on Amazon in Notepad"],
@@ -52,4 +53,5 @@ class DoScreenTaskPlugin(CommandPlugin):
         except (TypeError, ValueError):
             max_steps = 6
         confirmed = args.get("confirmed") is True
-        return self._agent.run(goal=goal, max_steps=max_steps, confirmed=confirmed)
+        mode = str(args.get("mode") or "drive").strip().lower()
+        return self._agent.run(goal=goal, max_steps=max_steps, confirmed=confirmed, mode=mode)

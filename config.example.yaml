@@ -23,6 +23,7 @@ gemini_live:
   openrouter_base_url: https://openrouter.ai/api/v1
   openrouter_model: google/gemini-2.5-flash
   openrouter_api_key_env: OPENROUTER_API_KEY
+  stream_dsl: false
 memory:
   dir: memory
   profile_file: PROFILE.md
@@ -108,6 +109,11 @@ safety:
   allow_power_commands: false
   allow_ui_automation: true
   mouse_override_abort: false
+  low_level_hooks: true
+  guide_mode: false
+  safety_gate_enabled: true
+  use_out_of_process_uia: true
+  action_guard_enabled: true
 apps:
   notepad: notepad.exe
   calculator: calc.exe

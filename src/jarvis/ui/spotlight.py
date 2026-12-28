@@ -26,7 +26,7 @@ class SpotlightOverlay(QWidget):
         self._duration_ms = 3000
         self._pad_px = 14
         self._active = False
-        self._shape = "box"  # box | circle | arrow
+        self._shape = "box"  # box | circle | arrow | platter
         self._label = ""
         self._arrow_from = (0.0, 0.0)
         self._arrow_to = (0.0, 0.0)
@@ -50,6 +50,10 @@ class SpotlightOverlay(QWidget):
         self._timer.stop()
         self.hide()
 
+    def clear_annotations(self) -> None:
+        """Clear any active spotlight, arrow, circle, or platter overlay."""
+        self.stop()
+
     @property
     def accent_rgb(self) -> tuple[int, int, int]:
         return self._rgb
@@ -72,7 +76,7 @@ class SpotlightOverlay(QWidget):
     ) -> None:
         """Draw a glowing box, circle, or pointing arrow around a normalized 0..1000 target."""
         clean_shape = (shape or "box").strip().lower()
-        if clean_shape not in ("box", "circle", "arrow"):
+        if clean_shape not in ("box", "circle", "arrow", "platter"):
             clean_shape = "box"
         self._shape = clean_shape
         self._label = " ".join((label or "").strip().split())[:36]
@@ -297,6 +301,14 @@ class SpotlightOverlay(QWidget):
         if self._shape == "arrow":
             self._draw_arrow(painter, r, g, b, alpha, glow_alpha)
             self._draw_label_pill(painter, min(self._arrow_from[0], self._arrow_to[0]), 4.0, r, g, b, alpha)
+            painter.end()
+            return
+
+        if self._shape == "platter":
+            painter.setBrush(QColor(r, g, b, max(0, int(52 * fade * pulse))))
+            painter.setPen(QPen(QColor(r, g, b, min(220, int(alpha * 0.85))), 2.0))
+            painter.drawRoundedRect(rect, 12.0, 12.0)
+            self._draw_label_pill(painter, rect.left() + 4.0, 4.0, r, g, b, alpha)
             painter.end()
             return
 

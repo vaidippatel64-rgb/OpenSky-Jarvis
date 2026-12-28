@@ -73,6 +73,7 @@ from jarvis.ui.ghost_cursor import JarvisCursorOverlay
 from jarvis.ui.hotkey import WindowsHotkeyFilter
 from jarvis.ui.hud import HolographicHUDWidget
 from jarvis.ui.orb import JarvisOrbWidget
+from jarvis.ui.setup_wizard import SetupWizardDialog, needs_first_run_setup
 from jarvis.ui.spotlight import SpotlightOverlay
 from jarvis.ui.tray import JarvisTray
 from jarvis.ui.voice_enroll_dialog import VoiceEnrollDialog
@@ -174,6 +175,21 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
 
     app = QApplication(sys.argv)
     app.setQuitOnLastWindowClosed(False)
+
+    if needs_first_run_setup(Path(".env"), cfg_path) and os.environ.get("JARVIS_SKIP_SETUP") != "1":
+        wizard = SetupWizardDialog(
+            env_path=Path(".env"),
+            config_path=cfg_path,
+            devices_fn=list_input_devices,
+        )
+        if wizard.exec():
+            load_dotenv_if_present(".env")
+            config = load_config(cfg_path)
+            persona = get_persona(config.ui.persona)
+            key_pool = GeminiKeyPool.from_env()
+            api_key = key_pool.active_key
+            active_mode = resolve_engine_mode(config)
+
     app.setApplicationName(persona.display_name)
 
     memory_store = MemoryStore(
@@ -211,7 +227,10 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
     voice_id = VoiceIdentifier(config.voice_id)
 
     state_machine = AssistantStateMachine()
-    ui_guard = UIAutomationGuard(enabled=config.safety.allow_ui_automation)
+    ui_guard = UIAutomationGuard(
+        enabled=config.safety.allow_ui_automation,
+        guide_mode=config.safety.guide_mode,
+    )
     mark_registry = MarkRegistry()
     ocr_engine = ScreenOCREngine()
     clipboard_history = ClipboardHistoryService(
@@ -279,6 +298,7 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
     )
     click_ripple_callback_holder: list = []
     spotlight_callback_holder: list = []
+    clear_spotlight_callback_holder: list = []
     explainer_callback_holder: list = []
     hud_holder: list[HolographicHUDWidget] = []
     apply_persona_holder: list = []
@@ -371,6 +391,10 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
         if spotlight_callback_holder:
             spotlight_callback_holder[0](left, top, right, bottom, shape, label)
 
+    def _on_clear_visual() -> None:
+        if clear_spotlight_callback_holder:
+            clear_spotlight_callback_holder[0]()
+
     def _on_show_explainer(payload: dict) -> None:
         if explainer_callback_holder:
             explainer_callback_holder[0](payload)
@@ -383,6 +407,7 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
             else None
         ),
         mouse_override_enabled=config.safety.mouse_override_abort,
+        use_low_level_hooks=config.safety.low_level_hooks,
     )
 
     registry = create_default_registry(
@@ -408,6 +433,7 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
         stark_lab_plugin=stark_lab_plugin,
         on_click_visual=_on_click_visual,
         on_highlight_visual=_on_highlight_visual,
+        on_clear_visual=_on_clear_visual,
         on_show_explainer=_on_show_explainer,
         takeover_monitor=takeover_monitor,
         google_client=google_client,
@@ -570,12 +596,20 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
             float(orb.y() + 18),
         ),
     )
+    class _ClearOverlayBridge(QObject):
+        requested = Signal()
+
+    clear_overlay_bridge = _ClearOverlayBridge()
+    clear_overlay_bridge.requested.connect(spotlight.clear_annotations)
+    clear_spotlight_callback_holder.append(clear_overlay_bridge.requested.emit)
+
     tray = JarvisTray(
         hotkey_label=config.ui.hotkey,
         has_gemini_key=bool(api_key),
         screen_share_enabled=config.gemini_live.screen_share_enabled,
         ui_automation_enabled=config.safety.allow_ui_automation,
         dry_run_enabled=ui_guard.dry_run,
+        guide_mode_enabled=ui_guard.guide_mode,
         rapid_mode_enabled=config.gemini_live.rapid_mode,
         slim_toolset_enabled=config.gemini_live.slim_toolset,
         screen_memory_enabled=screen_memory.enabled,
@@ -721,7 +755,30 @@ def run_app(config_path: str | Path = "config.yaml") -> int:
     tray.enroll_voice_requested.connect(_open_enroll_dialog)
     tray.screen_share_toggled.connect(controller.set_screen_share)
     tray.ui_automation_toggled.connect(controller.set_ui_automation)
+    def _set_guide_mode(enabled: bool) -> None:
+        active = ui_guard.set_guide_mode(enabled)
+        tray.set_guide_mode(active)
+
+    def _open_setup_wizard() -> None:
+        dlg = SetupWizardDialog(
+            env_path=Path(".env"),
+            config_path=cfg_path,
+            devices_fn=list_input_devices,
+        )
+        if dlg.exec() and dlg.saved_summary:
+            load_dotenv_if_present(".env")
+            _set_guide_mode(bool(dlg.saved_summary.get("guide_mode", False)))
+            takeover_monitor.set_mouse_override_enabled(
+                bool(dlg.saved_summary.get("mouse_override_abort", False))
+            )
+            chosen_persona = str(dlg.saved_summary.get("persona") or "")
+            if chosen_persona:
+                _apply_persona(chosen_persona)
+            logger.info("Setup wizard settings saved (restart for new API keys/mode if changed).")
+
     tray.dry_run_toggled.connect(_set_dry_run)
+    tray.guide_mode_toggled.connect(_set_guide_mode)
+    tray.setup_wizard_requested.connect(_open_setup_wizard)
     tray.rapid_mode_toggled.connect(controller.set_rapid_mode)
     tray.slim_toolset_toggled.connect(controller.set_slim_toolset)
     def _launch_cdp_browser() -> None:

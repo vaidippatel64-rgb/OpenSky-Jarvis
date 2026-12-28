@@ -22,6 +22,16 @@ def main() -> None:
         zip_path = backup_brain()
         print(f"Backup created: {zip_path}")
         raise SystemExit(0)
+    if cmd in ("setup", "--setup"):
+        from PySide6.QtWidgets import QApplication
+
+        from jarvis.audio.mic import list_input_devices
+        from jarvis.ui.setup_wizard import SetupWizardDialog
+
+        qt_app = QApplication.instance() or QApplication(sys.argv)
+        dlg = SetupWizardDialog(devices_fn=list_input_devices)
+        accepted = bool(dlg.exec())
+        raise SystemExit(0 if accepted else 1)
 
     from jarvis.app import run_app
 

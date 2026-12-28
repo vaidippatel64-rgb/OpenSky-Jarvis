@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import nullcontext
 from typing import Any
 
@@ -18,7 +18,23 @@ from jarvis.commands.base import CommandResult, RiskLevel
 from jarvis.commands.registry import CommandRegistry
 from jarvis.commands.ui_control import UIAutomationGuard
 from jarvis.live.quota import GeminiKeyPool
+from jarvis.security.safety_gate import DisplayFrameFence, SafetyGate
 from jarvis.security.scrubber import scrub_sensitive_text
+from jarvis.vision.action_guard import ActionRepeatGuard
+from jarvis.vision.dsl import (
+    DSLAnnotate,
+    DSLClick,
+    DSLClickMark,
+    DSLConfirm,
+    DSLDone,
+    DSLFailed,
+    DSLHotkey,
+    DSLParseError,
+    DSLScroll,
+    DSLType,
+    DSLWait,
+    StreamingDSLFeed,
+)
 from jarvis.vision.screen import capture_screen_jpeg
 from jarvis.vision.som import MarkRegistry, collect_screen_marks
 from jarvis.vision.ui_tree import get_foreground_window_info
@@ -176,7 +192,11 @@ class VisionActionAgent:
         max_steps_cap: int = 8,
         capture_fn: Callable[[tuple[float, float] | None], tuple[bytes, list[dict[str, Any]], str]] | None = None,
         model_call_fn: Callable[[bytes, str], str] | None = None,
+        model_stream_fn: Callable[[bytes, str], Iterable[str]] | None = None,
         local_model_call_fn: Callable[[str], str] | None = None,
+        stream_dsl: bool = False,
+        safety_gate: SafetyGate | None = None,
+        frame_fence: DisplayFrameFence | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._registry_getter = registry_getter
@@ -201,7 +221,12 @@ class VisionActionAgent:
         self._max_steps_cap = max(1, int(max_steps_cap))
         self._capture_fn = capture_fn
         self._model_call_fn = model_call_fn
+        self._model_stream_fn = model_stream_fn
         self._local_model_call_fn = local_model_call_fn
+        self._stream_dsl = bool(stream_dsl)
+        self._safety_gate = safety_gate if safety_gate is not None else SafetyGate()
+        self._frame_fence = frame_fence
+        self._repeat_guard = ActionRepeatGuard()
         self._sleep = sleep_fn
         self._last_brain_used = ""
         self._last_ocr_text = ""
@@ -619,6 +644,126 @@ class VisionActionAgent:
             "- Never auto-send messages or bypass purchases/deletes; return status='needs_confirmation' with a clear question."
         )
 
+    def _default_model_stream(self, jpeg_bytes: bytes, prompt_text: str) -> Iterable[str]:
+        pool = self._key_pool
+        if (
+            self._vision_provider in ("auto", "gemini")
+            and pool is not None
+            and pool.key_count > 0
+            and pool.has_available_key()
+        ):
+            key = pool.active_key or pool.next_available_key()
+            if key:
+                try:
+                    from google import genai
+                    from google.genai import types
+
+                    client = genai.Client(api_key=key)
+                    contents = [
+                        types.Part.from_bytes(data=jpeg_bytes, mime_type="image/jpeg"),
+                        prompt_text,
+                    ]
+                    stream = client.models.generate_content_stream(
+                        model=self._model,
+                        contents=contents,
+                        config=types.GenerateContentConfig(temperature=0.1),
+                    )
+                    self._last_brain_used = "gemini_stream_dsl"
+                    for chunk in stream:
+                        txt = str(getattr(chunk, "text", "") or "")
+                        if txt:
+                            yield txt
+                    return
+                except Exception as exc:
+                    logger.debug("Gemini DSL stream failed; falling back (%s).", exc)
+        if self._has_openrouter_configured() and self._openrouter_call_fn is None:
+            key = self._openrouter_api_key or os.environ.get(self._openrouter_api_key_env, "").strip()
+            if key:
+                try:
+                    b64 = base64.b64encode(jpeg_bytes).decode("ascii")
+                    url = f"{self._openrouter_base_url.rstrip('/')}/chat/completions"
+                    headers = {
+                        "Authorization": f"Bearer {key}",
+                        "HTTP-Referer": "https://jarvis.local",
+                        "X-Title": "Jarvis Desktop",
+                    }
+                    payload = {
+                        "model": self._openrouter_model,
+                        "temperature": 0.1,
+                        "max_tokens": 256,
+                        "stream": True,
+                        "messages": [
+                            {
+                                "role": "user",
+                                "content": [
+                                    {"type": "text", "text": prompt_text},
+                                    {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}},
+                                ],
+                            }
+                        ],
+                    }
+                    self._last_brain_used = "openrouter_stream_dsl"
+                    with httpx.stream("POST", url, headers=headers, json=payload, timeout=35.0) as resp:
+                        resp.raise_for_status()
+                        for line in resp.iter_lines():
+                            if not line or not line.startswith("data:"):
+                                continue
+                            raw_data = line[5:].strip()
+                            if raw_data == "[DONE]":
+                                break
+                            try:
+                                evt = json.loads(raw_data)
+                                delta = (((evt.get("choices") or [{}])[0]).get("delta") or {}).get("content")
+                                if delta:
+                                    yield str(delta)
+                            except Exception:
+                                continue
+                    return
+                except Exception as exc:
+                    logger.debug("OpenRouter DSL stream failed; falling back (%s).", exc)
+        yield self._default_model_call(jpeg_bytes, prompt_text)
+
+    def _build_dsl_prompt(
+        self,
+        goal: str,
+        active_window: str,
+        marks: list[dict[str, Any]],
+        history: list[dict[str, Any]],
+        *,
+        guide_mode: bool = False,
+    ) -> str:
+        safe_marks = [
+            {**m, "name": scrub_sensitive_text(str(m.get("name") or ""))}
+            for m in marks[:45]
+        ]
+        mode_rule = (
+            "GUIDE MODE ONLY: Emit ONLY circle/arrow/box/platter/done/failed/confirm — NEVER click/type/hotkey/scroll."
+            if guide_mode
+            else "Emit one short command per line terminated by newline (line N executes immediately)."
+        )
+        return (
+            "You are Jarvis's line-streaming Vision & Action controller.\n"
+            f"{mode_rule}\n"
+            "Allowed DSL lines:\n"
+            "  click_mark <id> [left|right] [double] : <expected_name>\n"
+            "  click <x>,<y> [left|right] [double] : <label>\n"
+            "  type [enter:]<text>\n"
+            "  hotkey <combo>\n"
+            "  scroll <up|down> [1-10]\n"
+            "  wait <seconds>\n"
+            "  circle <x>,<y>,<r> : <label>\n"
+            "  arrow <x1>,<y1>,<x2>,<y2> : <label>\n"
+            "  box <x1>,<y1>,<x2>,<y2> : <label>\n"
+            "  platter <x1>,<y1>,<x2>,<y2> : <label>\n"
+            "  confirm <question>\n"
+            "  done <brief summary>\n"
+            "  failed <brief reason>\n\n"
+            f"GOAL: {goal}\n"
+            f"ACTIVE WINDOW: {active_window or 'unknown'}\n"
+            f"MARKS: {json.dumps(safe_marks)}\n"
+            f"HISTORY: {json.dumps(history[-6:])}\n"
+        )
+
     def _sleep_abortable(self, seconds: float) -> bool:
         remaining_ms = max(0, int(round(seconds * 1000)))
         while remaining_ms > 0:
@@ -629,12 +774,61 @@ class VisionActionAgent:
             remaining_ms -= chunk
         return not self._guard.aborted
 
+    def _map_dsl_to_tool(self, cmd: Any, *, guide_active: bool) -> tuple[str, dict[str, Any]]:
+        if isinstance(cmd, DSLClickMark):
+            if guide_active:
+                return (
+                    "highlight_screen",
+                    {"mark_id": cmd.mark_id, "shape": "circle", "label": cmd.expected_name},
+                )
+            args: dict[str, Any] = {"mark_id": cmd.mark_id, "button": cmd.button, "double_click": cmd.double_click}
+            if cmd.expected_name:
+                args["expected_name"] = cmd.expected_name
+            return ("click_mark", args)
+        if isinstance(cmd, DSLClick):
+            if guide_active:
+                return (
+                    "highlight_screen",
+                    {"x": cmd.x, "y": cmd.y, "shape": "arrow", "label": cmd.target_description},
+                )
+            return (
+                "click_screen",
+                {
+                    "x": cmd.x,
+                    "y": cmd.y,
+                    "button": cmd.button,
+                    "double_click": cmd.double_click,
+                    "target_description": cmd.target_description or "target",
+                },
+            )
+        if isinstance(cmd, DSLType):
+            return ("type_text", {"text": cmd.text, "press_enter": cmd.press_enter})
+        if isinstance(cmd, DSLHotkey):
+            return ("press_key", {"keys": cmd.keys})
+        if isinstance(cmd, DSLScroll):
+            args = {"direction": cmd.direction, "amount": cmd.amount}
+            if cmd.x is not None and cmd.y is not None:
+                args["x"], args["y"] = cmd.x, cmd.y
+            return ("scroll_screen", args)
+        if isinstance(cmd, DSLAnnotate):
+            return (
+                "highlight_screen",
+                {
+                    "x": (cmd.left + cmd.right) / 2.0,
+                    "y": (cmd.top + cmd.bottom) / 2.0,
+                    "shape": cmd.shape,
+                    "label": cmd.label,
+                },
+            )
+        return ("none", {})
+
     def run(
         self,
         goal: str,
         *,
         max_steps: int = 6,
         confirmed: bool = False,
+        mode: str = "drive",
     ) -> CommandResult:
         clean_goal = (goal or "").strip()
         if not clean_goal:
@@ -645,12 +839,22 @@ class VisionActionAgent:
                 spoken_response="Screen clicks and typing are currently disabled in the tray menu, sir.",
             )
 
+        guide_active = self._guard.guide_mode or (mode or "").strip().lower() == "guide"
         steps_limit = max(1, min(self._max_steps_cap, int(max_steps)))
         capture_fn = self._capture_fn or self._default_capture
         model_fn = self._model_call_fn or self._default_model_call
+        use_stream = self._model_stream_fn is not None or (
+            self._stream_dsl and self._model_call_fn is None
+        )
         registry = self._registry_getter()
+        fence = (
+            self._frame_fence
+            if (self._frame_fence is not None and (self._capture_fn is None or self._frame_fence is not None))
+            else None
+        )
 
         self._last_brain_used = ""
+        self._repeat_guard.reset()
         self._guard.clear_takeover()
         scope = (
             self._takeover.activity_scope()
@@ -679,33 +883,262 @@ class VisionActionAgent:
                         spoken_response="I couldn't capture the screen for that task, sir.",
                         data={"steps": history, "error": str(exc)},
                     )
+                expected_identity = fence.snapshot() if fence is not None else None
 
-                cdp_tabs: list[dict[str, Any]] = []
-                if self._cdp is not None:
+                if use_stream:
+                    stream_fn = self._model_stream_fn or self._default_model_stream
+                    dsl_prompt = self._build_dsl_prompt(
+                        clean_goal, active_win, legend, history, guide_mode=guide_active
+                    )
+                    feed = StreamingDSLFeed()
+                    raw_chunks: list[str] = []
+                    decided_mode = ""  # "dsl" | "json"
+                    executed_click_in_frame = False
                     try:
-                        if self._cdp.is_connected():
-                            cdp_tabs = self._cdp.list_tabs()
-                    except Exception:
-                        cdp_tabs = []
+                        for chunk in stream_fn(jpeg, dsl_prompt):
+                            if self._guard.aborted:
+                                reason = self._guard.abort_reason or "user takeover"
+                                return CommandResult(
+                                    success=False,
+                                    spoken_response=f"Stopped screen task — you took control ({reason}), sir.",
+                                    data={"aborted": True, "abort_reason": reason, "steps": history},
+                                )
+                            text_chunk = str(chunk or "")
+                            if not text_chunk:
+                                continue
+                            raw_chunks.append(text_chunk)
+                            if not decided_mode:
+                                stripped = "".join(raw_chunks).lstrip()
+                                if not stripped:
+                                    continue
+                                decided_mode = "json" if stripped.startswith("{") else "dsl"
+                            if decided_mode == "json":
+                                continue
+                            cmds = feed.feed(text_chunk)
+                            for cmd in cmds:
+                                if isinstance(cmd, DSLDone):
+                                    out_data: dict[str, Any] = {
+                                        "steps": history,
+                                        "count": len(history),
+                                        "brain_used": self._last_brain_used or "stream_dsl",
+                                        "stream_dsl": True,
+                                    }
+                                    if guide_active:
+                                        out_data["guide_mode"] = True
+                                    if last_click is not None:
+                                        out_data["x"], out_data["y"] = last_click
+                                    return CommandResult(
+                                        success=True,
+                                        spoken_response=cmd.summary or "Done with that screen task, sir.",
+                                        data=out_data,
+                                    )
+                                if isinstance(cmd, DSLFailed):
+                                    return CommandResult(
+                                        success=False,
+                                        spoken_response=cmd.reason or "I couldn't complete that screen task, sir.",
+                                        data={
+                                            "steps": history,
+                                            "count": len(history),
+                                            "brain_used": self._last_brain_used or "stream_dsl",
+                                            "stream_dsl": True,
+                                        },
+                                    )
+                                if isinstance(cmd, DSLConfirm):
+                                    return CommandResult(
+                                        success=False,
+                                        spoken_response=cmd.prompt,
+                                        data={
+                                            "needs_confirmation": True,
+                                            "prompt": cmd.prompt,
+                                            "steps": history,
+                                            "stream_dsl": True,
+                                        },
+                                    )
+                                if isinstance(cmd, DSLWait):
+                                    if not self._sleep_abortable(cmd.ms / 1000.0):
+                                        reason = self._guard.abort_reason or "user takeover"
+                                        return CommandResult(
+                                            success=False,
+                                            spoken_response=f"Stopped screen task — you took control ({reason}), sir.",
+                                            data={"aborted": True, "abort_reason": reason, "steps": history},
+                                        )
+                                    history.append({"step": len(history) + 1, "action": "wait_ms", "ok": True, "ms": cmd.ms})
+                                    continue
 
-                prompt = self._build_prompt(clean_goal, active_win, legend, history, cdp_tabs)
-                try:
-                    raw_reply = model_fn(jpeg, prompt)
-                    decision = _extract_json_object(raw_reply)
-                except Exception as exc:
-                    if self._guard.aborted:
-                        reason = self._guard.abort_reason or "user takeover"
+                                tool_name, tool_args = self._map_dsl_to_tool(cmd, guide_active=guide_active)
+                                if tool_name == "none":
+                                    continue
+                                is_click_tool = tool_name in ("click_mark", "click_screen", "click_ui_element")
+                                if is_click_tool and executed_click_in_frame:
+                                    # Enforce up-to-next-look: never run a blind second click on the same frame.
+                                    history.append({
+                                        "step": len(history) + 1,
+                                        "action": tool_name,
+                                        "ok": False,
+                                        "message": "deferred until fresh screenshot",
+                                    })
+                                    break
+                                if guide_active and tool_name in ("type_text", "press_key", "scroll_screen"):
+                                    history.append({
+                                        "step": len(history) + 1,
+                                        "action": tool_name,
+                                        "ok": False,
+                                        "message": "blocked in guide mode",
+                                    })
+                                    continue
+                                if fence is not None and not guide_active and tool_name != "highlight_screen":
+                                    ok_f, reason_f = fence.verify(expected_identity)
+                                    if not ok_f:
+                                        return CommandResult(
+                                            success=False,
+                                            spoken_response=f"Paused before acting: {reason_f}, sir.",
+                                            data={"fence_aborted": True, "reason": reason_f, "steps": history},
+                                        )
+                                plugin = registry.get(tool_name)
+                                if plugin is None:
+                                    history.append({"step": len(history) + 1, "action": tool_name, "ok": False, "message": f"{tool_name} unavailable"})
+                                    continue
+                                if confirmed and "confirmed" not in tool_args:
+                                    tool_args["confirmed"] = True
+                                sig = self._repeat_guard.build_signature(
+                                    tool_name,
+                                    tool_args,
+                                    window_id=str(getattr(expected_identity, "hwnd", "") or ""),
+                                )
+                                if not guide_active and tool_name != "highlight_screen" and self._repeat_guard.is_blocked_repeat(sig):
+                                    history.append({"step": len(history) + 1, "action": tool_name, "ok": False, "message": "blocked repeat after no change"})
+                                    continue
+                                res = plugin.execute(tool_args)
+                                if not res.success and res.data and res.data.get("needs_confirmation"):
+                                    prompt_msg = str(res.data.get("prompt") or res.spoken_response)
+                                    return CommandResult(
+                                        success=False,
+                                        spoken_response=prompt_msg,
+                                        data={"needs_confirmation": True, "prompt": prompt_msg, "steps": history},
+                                    )
+                                entry_s: dict[str, Any] = {
+                                    "step": len(history) + 1,
+                                    "action": tool_name,
+                                    "ok": res.success,
+                                    "message": res.spoken_response,
+                                    "stream_dsl": True,
+                                }
+                                if isinstance(res.data, dict) and "x" in res.data and "y" in res.data:
+                                    try:
+                                        last_click = (float(res.data["x"]), float(res.data["y"]))
+                                        entry_s["x"], entry_s["y"] = last_click
+                                    except (TypeError, ValueError):
+                                        pass
+                                history.append(entry_s)
+                                if is_click_tool:
+                                    executed_click_in_frame = True
+                        if decided_mode == "dsl":
+                            for cmd in feed.flush():
+                                if isinstance(cmd, DSLDone):
+                                    out_data = {
+                                        "steps": history,
+                                        "count": len(history),
+                                        "brain_used": self._last_brain_used or "stream_dsl",
+                                        "stream_dsl": True,
+                                    }
+                                    if guide_active:
+                                        out_data["guide_mode"] = True
+                                    if last_click is not None:
+                                        out_data["x"], out_data["y"] = last_click
+                                    return CommandResult(
+                                        success=True,
+                                        spoken_response=cmd.summary or "Done with that screen task, sir.",
+                                        data=out_data,
+                                    )
+                                if isinstance(cmd, DSLFailed):
+                                    return CommandResult(
+                                        success=False,
+                                        spoken_response=cmd.reason or "I couldn't complete that screen task, sir.",
+                                        data={"steps": history, "count": len(history), "stream_dsl": True},
+                                    )
+                                if isinstance(cmd, DSLConfirm):
+                                    return CommandResult(
+                                        success=False,
+                                        spoken_response=cmd.prompt,
+                                        data={"needs_confirmation": True, "prompt": cmd.prompt, "steps": history, "stream_dsl": True},
+                                    )
+                                tool_name, tool_args = self._map_dsl_to_tool(cmd, guide_active=guide_active)
+                                if tool_name != "none":
+                                    if guide_active and tool_name in ("type_text", "press_key", "scroll_screen"):
+                                        continue
+                                    plugin = registry.get(tool_name)
+                                    if plugin is not None:
+                                        if confirmed and "confirmed" not in tool_args:
+                                            tool_args["confirmed"] = True
+                                        res = plugin.execute(tool_args)
+                                        history.append({
+                                            "step": len(history) + 1,
+                                            "action": tool_name,
+                                            "ok": res.success,
+                                            "message": res.spoken_response,
+                                            "stream_dsl": True,
+                                        })
+                            if self._guard.dry_run:
+                                return CommandResult(
+                                    success=True,
+                                    spoken_response="Dry-run preview: streamed DSL plan evaluated, sir.",
+                                    data={"dry_run": True, "steps": history, "count": len(history), "stream_dsl": True},
+                                )
+                            if not self._sleep_abortable(0.35):
+                                reason = self._guard.abort_reason or "user takeover"
+                                return CommandResult(
+                                    success=False,
+                                    spoken_response=f"Stopped screen task — you took control ({reason}), sir.",
+                                    data={"aborted": True, "abort_reason": reason, "steps": history},
+                                )
+                            continue
+                        if decided_mode == "json":
+                            decision = _extract_json_object("".join(raw_chunks))
+                        else:
+                            decision = {"status": "continue", "action": "none"}
+                    except (DSLParseError, Exception) as exc:
+                        if self._guard.aborted:
+                            reason = self._guard.abort_reason or "user takeover"
+                            return CommandResult(
+                                success=False,
+                                spoken_response=f"Stopped screen task — you took control ({reason}), sir.",
+                                data={"aborted": True, "abort_reason": reason, "steps": history},
+                            )
+                        logger.warning("VisionActionAgent DSL stream error on step %d: %s", step_idx + 1, exc)
                         return CommandResult(
                             success=False,
-                            spoken_response=f"Stopped screen task — you took control ({reason}), sir.",
-                            data={"aborted": True, "abort_reason": reason, "steps": history},
+                            spoken_response="The vision agent hit an error reading that screen, sir.",
+                            data={"steps": history, "error": str(exc)},
                         )
-                    logger.warning("VisionActionAgent step %d parse/model error: %s", step_idx + 1, exc)
-                    return CommandResult(
-                        success=False,
-                        spoken_response="The vision agent hit an error reading that screen, sir.",
-                        data={"steps": history, "error": str(exc)},
-                    )
+                    # If JSON fallback was triggered inside stream mode, reuse `decision` below.
+                    cdp_tabs = []
+                else:
+                    cdp_tabs = []
+                    if self._cdp is not None:
+                        try:
+                            if self._cdp.is_connected():
+                                cdp_tabs = self._cdp.list_tabs()
+                        except Exception:
+                            cdp_tabs = []
+
+                    prompt = self._build_prompt(clean_goal, active_win, legend, history, cdp_tabs)
+                    try:
+                        raw_reply = model_fn(jpeg, prompt)
+                        decision = _extract_json_object(raw_reply)
+                    except Exception as exc:
+                        if self._guard.aborted:
+                            reason = self._guard.abort_reason or "user takeover"
+                            return CommandResult(
+                                success=False,
+                                spoken_response=f"Stopped screen task — you took control ({reason}), sir.",
+                                data={"aborted": True, "abort_reason": reason, "steps": history},
+                            )
+                        logger.warning("VisionActionAgent step %d parse/model error: %s", step_idx + 1, exc)
+                        return CommandResult(
+                            success=False,
+                            spoken_response="The vision agent hit an error reading that screen, sir.",
+                            data={"steps": history, "error": str(exc)},
+                        )
                 if self._guard.aborted:
                     reason = self._guard.abort_reason or "user takeover"
                     return CommandResult(
@@ -777,6 +1210,31 @@ class VisionActionAgent:
                 target_tool = "read_screen_text" if action == "click_text" else action
                 if action == "click_text":
                     action_args["action"] = "click_text"
+                if guide_active and target_tool in ("click_mark", "click_screen", "click_ui_element"):
+                    target_tool = "highlight_screen"
+                    action_args = {
+                        k: action_args[k]
+                        for k in ("mark_id", "x", "y", "name", "window", "label")
+                        if k in action_args
+                    }
+                    action_args.setdefault("shape", "circle")
+                elif guide_active and target_tool in ("type_text", "press_key", "scroll_screen"):
+                    history.append({
+                        "step": step_idx + 1,
+                        "action": action,
+                        "ok": False,
+                        "message": "blocked in guide mode",
+                    })
+                    continue
+
+                if fence is not None and not guide_active and target_tool not in ("highlight_screen", "none"):
+                    ok_f, reason_f = fence.verify(expected_identity)
+                    if not ok_f:
+                        return CommandResult(
+                            success=False,
+                            spoken_response=f"Paused before acting: {reason_f}, sir.",
+                            data={"fence_aborted": True, "reason": reason_f, "steps": history},
+                        )
 
                 plugin = registry.get(target_tool)
                 if plugin is None:
@@ -806,6 +1264,20 @@ class VisionActionAgent:
                         data={"aborted": True, "abort_reason": reason, "steps": history},
                     )
 
+                sig = self._repeat_guard.build_signature(
+                    target_tool,
+                    action_args,
+                    window_id=str(getattr(expected_identity, "hwnd", "") or ""),
+                )
+                if not guide_active and target_tool != "highlight_screen" and self._repeat_guard.is_blocked_repeat(sig):
+                    history.append({
+                        "step": step_idx + 1,
+                        "action": action,
+                        "ok": False,
+                        "message": "blocked duplicate action after no visible change",
+                    })
+                    continue
+
                 res = plugin.execute(action_args)
                 if not res.success and res.data and res.data.get("needs_confirmation"):
                     prompt_msg = str(res.data.get("prompt") or res.spoken_response)
@@ -814,6 +1286,10 @@ class VisionActionAgent:
                         spoken_response=prompt_msg,
                         data={"needs_confirmation": True, "prompt": prompt_msg, "steps": history},
                     )
+                if isinstance(res.data, dict) and res.data.get("scroll_verified") is False:
+                    self._repeat_guard.record_attempt(sig, changed=False)
+                elif res.success:
+                    self._repeat_guard.record_attempt(sig, changed=True)
 
                 entry: dict[str, Any] = {
                     "step": step_idx + 1,

@@ -1,5 +1,6 @@
 # OpenSky-Jarvis — Windows Voice, Vision & Automation AI
 
+[![CI](https://github.com/vaidippatel64-rgb/OpenSky-Jarvis/actions/workflows/ci.yml/badge.svg)](https://github.com/vaidippatel64-rgb/OpenSky-Jarvis/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-cyan.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](pyproject.toml)
 [![Platform: Windows 10/11](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6.svg)](#windows-quick-start)
@@ -37,6 +38,15 @@ Voice / Hotkey (Ctrl+Alt+Space) / HUD Text Bar
 - **Built-in Camera & Voice Intelligence:** Optional local Voice ID (WeSpeaker CAM++), MediaPipe hand gestures, and webcam privacy Face Shield.
 - **MCP Hub:** Connect stdio or HTTP/SSE MCP servers (presets for Composio, Zapier, GitHub, Notion, Playwright, Filesystem, Spotify).
 - **Lightweight Native `Jarvis.exe`:** ~75 KB `.NET Framework` launcher with a custom Arc-Reactor icon, zero terminal window, and single-instance mutex protection.
+
+### v5.2 Safety, Speed & Onboarding Upgrades
+- **Line-Streaming DSL (`vision/dsl.py`):** Incremental newline-delimited vision commands execute immediately as each line streams in (with automatic JSON fallback and look-barrier protection before blind second clicks).
+- **Host-Enforced `SafetyGate` & `DisplayFrameFence`:** Blocks password managers (`1Password`, `Bitwarden`, `KeePassXC`) and UAC prompts (`consent.exe`), guards destructive commands & Luhn card numbers, and verifies foreground window identity + process start time before acting.
+- **Win32 `"JRVS"` Magic-Tag Human Takeover:** Tags every synthetic `SendInput` packet (`dwExtraInfo = 0x4A525653`) so optional `WH_MOUSE_LL` / `WH_KEYBOARD_LL` hooks ignore Jarvis's own moves while catching real human input with 3 quiet timers and double-`Esc` emergency abort.
+- **Out-of-Process DPI-Aware C# UIA Helper (`scripts/UiaHelper.cs`):** Reads Windows UI Automation controls in an isolated `PER_MONITOR_AWARE_V2` process (skipping `IsPassword` fields and capping node scans) so frozen apps never hang Jarvis.
+- **Annotation-Only Guide Mode & Platter Overlays:** Toggle **Guide Mode** from the tray (or call `highlight_screen` / `"show me where Export is"`) to draw click-through arrows, circles, boxes, or platters without clicking, plus `"clear annotations"`.
+- **Stateful Instant Repeats:** Sub-millisecond follow-up scrolling (`"scroll down a lot"` → `"again"` → `"a little more"`).
+- **PySide6 First-Run Setup Wizard (`python -m jarvis setup`):** Guided 3-step onboarding with API key provider auto-detection, mic level test, persona picker, and safety toggles.
 
 ---
 

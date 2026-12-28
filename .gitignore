@@ -11,6 +11,7 @@ token.json
 /models/
 /logs/
 /Jarvis.exe
+/bin/
 __pycache__/
 .pytest_cache/
 *.pyc

@@ -157,6 +157,11 @@ class SafetyConfig:
     allow_power_commands: bool = False
     allow_ui_automation: bool = True
     mouse_override_abort: bool = False
+    low_level_hooks: bool = True
+    guide_mode: bool = False
+    safety_gate_enabled: bool = True
+    use_out_of_process_uia: bool = True
+    action_guard_enabled: bool = True
 
 
 @dataclass
@@ -183,6 +188,7 @@ class GeminiLiveConfig:
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
     openrouter_model: str = "google/gemini-2.5-flash"
     openrouter_api_key_env: str = "OPENROUTER_API_KEY"
+    stream_dsl: bool = False
 
 
 @dataclass

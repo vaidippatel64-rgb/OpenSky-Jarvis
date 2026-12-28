@@ -53,6 +53,8 @@ class JarvisTray(QSystemTrayIcon):
     screen_share_toggled = Signal(bool)
     ui_automation_toggled = Signal(bool)
     dry_run_toggled = Signal(bool)
+    guide_mode_toggled = Signal(bool)
+    setup_wizard_requested = Signal()
     rapid_mode_toggled = Signal(bool)
     slim_toolset_toggled = Signal(bool)
     launch_cdp_browser_requested = Signal()
@@ -76,6 +78,7 @@ class JarvisTray(QSystemTrayIcon):
         screen_share_enabled: bool = False,
         ui_automation_enabled: bool = True,
         dry_run_enabled: bool = False,
+        guide_mode_enabled: bool = False,
         rapid_mode_enabled: bool = True,
         slim_toolset_enabled: bool = True,
         screen_memory_enabled: bool = False,
@@ -157,6 +160,11 @@ class JarvisTray(QSystemTrayIcon):
         self._dry_run_action.setChecked(dry_run_enabled)
         self._dry_run_action.toggled.connect(self.dry_run_toggled.emit)
 
+        self._guide_mode_action = self._menu.addAction("Guide Mode (Annotate Only)")
+        self._guide_mode_action.setCheckable(True)
+        self._guide_mode_action.setChecked(guide_mode_enabled)
+        self._guide_mode_action.toggled.connect(self.guide_mode_toggled.emit)
+
         self._rapid_mode_action = self._menu.addAction("Rapid Mode (Skydive Speed)")
         self._rapid_mode_action.setCheckable(True)
         self._rapid_mode_action.setChecked(rapid_mode_enabled)
@@ -205,6 +213,8 @@ class JarvisTray(QSystemTrayIcon):
             self._lang_actions[code] = act
 
         self._memory_action = self._menu.addAction("Open Memory Folder")
+        self._setup_wizard_action = self._menu.addAction("Run Setup Wizard...")
+        self._setup_wizard_action.triggered.connect(self.setup_wizard_requested.emit)
 
         self._autostart_action = self._menu.addAction("Start with Windows")
         self._autostart_action.setCheckable(True)
@@ -259,6 +269,11 @@ class JarvisTray(QSystemTrayIcon):
         self._dry_run_action.blockSignals(True)
         self._dry_run_action.setChecked(bool(enabled))
         self._dry_run_action.blockSignals(False)
+
+    def set_guide_mode(self, enabled: bool) -> None:
+        self._guide_mode_action.blockSignals(True)
+        self._guide_mode_action.setChecked(bool(enabled))
+        self._guide_mode_action.blockSignals(False)
 
     def set_microphones(
         self,

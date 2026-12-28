@@ -22,10 +22,15 @@ from jarvis.commands.base import (
     CommandSpec,
     RiskLevel,
 )
+from jarvis.security.safety_gate import SafetyGate
 from jarvis.vision.som import MarkRegistry
 from jarvis.vision.ui_tree import UIElementLocator
 
 logger = logging.getLogger(__name__)
+
+# Unique magic tag stamped in Win32 SendInput dwExtraInfo so WH_MOUSE_LL / WH_KEYBOARD_LL
+# hooks ignore Jarvis's own synthetic input while detecting real user takeover instantly.
+JARVIS_INPUT_MAGIC: int = 0x4A525653  # "JRVS"
 
 # Win32 SendInput constants
 INPUT_MOUSE = 0
@@ -78,7 +83,7 @@ ALWAYS_BLOCKED_COMBOS: frozenset[str] = frozenset(
     {"ctrl+alt+del", "ctrl+alt+delete"}
 )
 
-CONFIRM_KEY_COMBOS: frozenset[str] = frozenset({"alt+f4", "win+r"})
+CONFIRM_KEY_COMBOS: frozenset[str] = frozenset({"alt+f4", "win+r", "shift+del", "ctrl+shift+del"})
 
 _KEY_VK_MAP: dict[str, int] = {
     "ctrl": 0x11,
@@ -121,7 +126,19 @@ _KEY_VK_MAP: dict[str, int] = {
 }
 
 _TYPE_RE = re.compile(r"^type\s+(.+)$")
-_SCROLL_RE = re.compile(r"^scroll\s+(up|down)(?:\s+(\d+))?$")
+_SCROLL_RE = re.compile(
+    r"^scroll\s+(up|down)(?:\s+(a\s+little|slightly|a\s+lot|far|\d+))?$"
+)
+_SCROLL_REPEAT_RE = re.compile(r"^(?:scroll\s+again|again|more)$")
+_SCROLL_HALF_REPEAT_RE = re.compile(r"^(?:a\s+little\s+more|slightly\s+more)$")
+_GUIDE_HIGHLIGHT_RE = re.compile(
+    r"^(?:show\s+me\s+where|point\s+to|highlight|circle)\s+(?:the\s+)?(.+?)(?:\s+is)?$",
+    re.IGNORECASE,
+)
+_CLEAR_ANNOTATIONS_RE = re.compile(
+    r"^clear\s+(?:annotations|highlights|drawings|overlays)$",
+    re.IGNORECASE,
+)
 
 
 class MOUSEINPUT(ctypes.Structure):
@@ -170,12 +187,18 @@ class INPUT(ctypes.Structure):
 
 
 class UIAutomationGuard:
-    """Thread-safe runtime kill-switch, dry-run toggle, takeover flag, and bot cursor tracker."""
+    """Thread-safe runtime kill-switch, dry-run/guide toggle, takeover flag, and bot cursor tracker."""
 
-    def __init__(self, enabled: bool = True, dry_run: bool = False) -> None:
+    def __init__(
+        self,
+        enabled: bool = True,
+        dry_run: bool = False,
+        guide_mode: bool = False,
+    ) -> None:
         self._lock = threading.Lock()
         self._enabled = bool(enabled)
         self._dry_run = bool(dry_run)
+        self._guide_mode = bool(guide_mode)
         self._aborted = False
         self._abort_reason = ""
         self._bot_cursor: tuple[float, float, float] = (0.0, 0.0, 0.0)
@@ -201,6 +224,17 @@ class UIAutomationGuard:
             self._dry_run = bool(dry_run)
         logger.info("UI automation dry-run mode set to %s.", dry_run)
         return self._dry_run
+
+    @property
+    def guide_mode(self) -> bool:
+        with self._lock:
+            return self._guide_mode
+
+    def set_guide_mode(self, guide_mode: bool) -> bool:
+        with self._lock:
+            self._guide_mode = bool(guide_mode)
+        logger.info("UI automation guide mode set to %s.", guide_mode)
+        return self._guide_mode
 
     @property
     def aborted(self) -> bool:
@@ -327,7 +361,7 @@ def _ensure_cursor_in_scrollable_area(
                     mouseData=0,
                     dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                     time=0,
-                    dwExtraInfo=0,
+                    dwExtraInfo=JARVIS_INPUT_MAGIC,
                 ),
             )
             _send_inputs([move_in])
@@ -443,7 +477,7 @@ def win32_click(
             mouseData=0,
             dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
             time=0,
-            dwExtraInfo=0,
+            dwExtraInfo=JARVIS_INPUT_MAGIC,
         ),
     )
     _send_inputs([move_in])
@@ -453,8 +487,8 @@ def win32_click(
     up_flag = MOUSEEVENTF_RIGHTUP if is_right else MOUSEEVENTF_LEFTUP
     clicks = 2 if double_click else 1
     for i in range(clicks):
-        down = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(abs_x, abs_y, 0, down_flag | MOUSEEVENTF_ABSOLUTE, 0, 0))
-        up = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(abs_x, abs_y, 0, up_flag | MOUSEEVENTF_ABSOLUTE, 0, 0))
+        down = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(abs_x, abs_y, 0, down_flag | MOUSEEVENTF_ABSOLUTE, 0, JARVIS_INPUT_MAGIC))
+        up = INPUT(type=INPUT_MOUSE, mi=MOUSEINPUT(abs_x, abs_y, 0, up_flag | MOUSEEVENTF_ABSOLUTE, 0, JARVIS_INPUT_MAGIC))
         _send_inputs([down, up])
         if i + 1 < clicks:
             time.sleep(0.04)
@@ -480,7 +514,7 @@ def win32_click(
                         mouseData=0,
                         dwFlags=MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE,
                         time=0,
-                        dwExtraInfo=0,
+                        dwExtraInfo=JARVIS_INPUT_MAGIC,
                     ),
                 )
                 _send_inputs([restore_in])
@@ -495,7 +529,7 @@ def win32_scroll(direction: str = "down", amount: int = 3) -> None:
     delta = sign * WHEEL_DELTA * clamped
     inp = INPUT(
         type=INPUT_MOUSE,
-        mi=MOUSEINPUT(0, 0, delta & 0xFFFFFFFF, MOUSEEVENTF_WHEEL, 0, 0),
+        mi=MOUSEINPUT(0, 0, delta & 0xFFFFFFFF, MOUSEEVENTF_WHEEL, 0, JARVIS_INPUT_MAGIC),
     )
     _send_inputs([inp])
 
@@ -550,8 +584,8 @@ def _paste_text_preserving_clipboard(text: str, press_enter: bool = False) -> bo
             vk_enter = _KEY_VK_MAP["enter"]
             _send_inputs(
                 [
-                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, 0, 0, 0)),
-                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, KEYEVENTF_KEYUP, 0, 0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, 0, 0, JARVIS_INPUT_MAGIC)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, KEYEVENTF_KEYUP, 0, JARVIS_INPUT_MAGIC)),
                 ]
             )
         return True
@@ -585,18 +619,18 @@ def win32_type_text(text: str, press_enter: bool = False) -> None:
         if ch == "\n":
             _send_inputs(
                 [
-                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, 0, 0, 0)),
-                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, KEYEVENTF_KEYUP, 0, 0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, 0, 0, JARVIS_INPUT_MAGIC)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, KEYEVENTF_KEYUP, 0, JARVIS_INPUT_MAGIC)),
                 ]
             )
         else:
             code = ord(ch)
             _send_inputs(
                 [
-                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, 0)),
+                    INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE, 0, JARVIS_INPUT_MAGIC)),
                     INPUT(
                         type=INPUT_KEYBOARD,
-                        ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, 0),
+                        ki=KEYBDINPUT(0, code, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, 0, JARVIS_INPUT_MAGIC),
                     ),
                 ]
             )
@@ -604,8 +638,8 @@ def win32_type_text(text: str, press_enter: bool = False) -> None:
     if press_enter:
         _send_inputs(
             [
-                INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, 0, 0, 0)),
-                INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, KEYEVENTF_KEYUP, 0, 0)),
+                INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, 0, 0, JARVIS_INPUT_MAGIC)),
+                INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk_enter, 0, KEYEVENTF_KEYUP, 0, JARVIS_INPUT_MAGIC)),
             ]
         )
 
@@ -650,7 +684,7 @@ def win32_release_modifiers() -> None:
         return
     modifier_vks = (0x11, 0x12, 0x10, 0x5B)  # ctrl, alt, shift, left win
     inputs = [
-        INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0))
+        INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, JARVIS_INPUT_MAGIC))
         for vk in modifier_vks
     ]
     _send_inputs(inputs)
@@ -661,9 +695,9 @@ def win32_press_key(keys: str) -> None:
     vks = _parse_vk_combo(keys)
     inputs: list[INPUT] = []
     for vk in vks:
-        inputs.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, 0, 0, 0)))
+        inputs.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, 0, 0, JARVIS_INPUT_MAGIC)))
     for vk in reversed(vks):
-        inputs.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, 0)))
+        inputs.append(INPUT(type=INPUT_KEYBOARD, ki=KEYBDINPUT(vk, 0, KEYEVENTF_KEYUP, 0, JARVIS_INPUT_MAGIC)))
     _send_inputs(inputs)
 
 
@@ -676,11 +710,13 @@ class ClickScreenPlugin(CommandPlugin):
         click_fn: Callable[[float, float, str, bool], None] = win32_click,
         on_click_visual: Callable[[float, float], None] | None = None,
         on_highlight_visual: Callable[[float, float, float, float], None] | None = None,
+        safety_gate: SafetyGate | None = None,
     ) -> None:
         self._guard = guard
         self._click_fn = click_fn
         self._on_click_visual = on_click_visual
         self._on_highlight_visual = on_highlight_visual
+        self._safety_gate = safety_gate if safety_gate is not None else SafetyGate()
         self._spec = CommandSpec(
             name="click_screen",
             description=(
@@ -752,6 +788,58 @@ class ClickScreenPlugin(CommandPlugin):
                 target_desc,
                 y,
             )
+        if self._guard.guide_mode:
+            if self._on_highlight_visual is not None:
+                emit_highlight_visual(
+                    self._on_highlight_visual,
+                    max(0.0, x - 28.0),
+                    max(0.0, y - 28.0),
+                    min(1000.0, x + 28.0),
+                    min(1000.0, y + 28.0),
+                    shape="arrow",
+                    label=target_desc,
+                )
+            elif self._on_click_visual is not None:
+                emit_click_visual(self._on_click_visual, x, y, target_desc)
+            data = {
+                "guide_mode": True,
+                "x": x,
+                "y": y,
+                "target": target_desc,
+                "button": button,
+            }
+            if clamped_above_taskbar:
+                data["clamped_above_taskbar"] = True
+            return CommandResult(
+                success=True,
+                spoken_response=f"Guide mode: highlighted {target_desc} without clicking, sir.",
+                data=data,
+            )
+        verdict = self._safety_gate.check_click(
+            target_desc, confirmed=(args.get("confirmed") is True)
+        )
+        if verdict.outcome == "block":
+            return CommandResult(
+                success=False,
+                spoken_response=f"Blocked for safety: {verdict.reason}, sir.",
+                data={
+                    "blocked_by_safety_gate": True,
+                    "reason": verdict.reason,
+                    "category": verdict.category,
+                },
+            )
+        if verdict.outcome == "confirm":
+            prompt = f"Shall I proceed with {verdict.reason}, sir?"
+            return CommandResult(
+                success=False,
+                spoken_response=prompt,
+                data={
+                    "needs_confirmation": True,
+                    "prompt": prompt,
+                    "category": verdict.category,
+                    "instruction": "Ask the user for verbal confirmation first, then re-call click_screen with confirmed=true only if they say yes.",
+                },
+            )
         if self._guard.dry_run:
             if self._on_highlight_visual is not None:
                 self._on_highlight_visual(
@@ -805,11 +893,13 @@ class TypeTextPlugin(CommandPlugin):
         type_fn: Callable[[str, bool], None] = win32_type_text,
         press_fn: Callable[[str], None] = win32_press_key,
         sleep_fn: Callable[[float], None] = time.sleep,
+        safety_gate: SafetyGate | None = None,
     ) -> None:
         self._guard = guard
         self._type_fn = type_fn
         self._press_fn = press_fn
         self._sleep = sleep_fn
+        self._safety_gate = safety_gate if safety_gate is not None else SafetyGate()
         self._spec = CommandSpec(
             name="type_text",
             description="Type text into the currently focused input box on the user's screen.",
@@ -850,8 +940,39 @@ class TypeTextPlugin(CommandPlugin):
         text = str(args.get("text") or "")
         if not text:
             return CommandResult(success=False, spoken_response="What would you like me to type, sir?")
+        if self._guard.guide_mode:
+            return CommandResult(
+                success=False,
+                spoken_response="Guide mode is active (annotations only — no input sent), sir.",
+                data={"guide_mode": True, "blocked_by_guide_mode": True},
+            )
         press_enter = bool(args.get("press_enter", False))
         clear_first = bool(args.get("clear_first", False))
+        verdict = self._safety_gate.check_text_input(
+            text, confirmed=(args.get("confirmed") is True)
+        )
+        if verdict.outcome == "block":
+            return CommandResult(
+                success=False,
+                spoken_response=f"Blocked for safety: {verdict.reason}, sir.",
+                data={
+                    "blocked_by_safety_gate": True,
+                    "reason": verdict.reason,
+                    "category": verdict.category,
+                },
+            )
+        if verdict.outcome == "confirm":
+            prompt = f"Hold on, sir — {verdict.reason}. Shall I still type it?"
+            return CommandResult(
+                success=False,
+                spoken_response=prompt,
+                data={
+                    "needs_confirmation": True,
+                    "prompt": prompt,
+                    "category": verdict.category,
+                    "instruction": "Ask the user for verbal confirmation first, then re-call type_text with confirmed=true only if they say yes.",
+                },
+            )
         if self._guard.dry_run:
             return CommandResult(
                 success=True,
@@ -881,7 +1002,7 @@ class TypeTextPlugin(CommandPlugin):
 
 
 class ScrollScreenPlugin(CommandPlugin):
-    """Scrolls the active window up or down."""
+    """Scrolls the active window up or down with stateful instant repeats."""
 
     def __init__(
         self,
@@ -891,28 +1012,46 @@ class ScrollScreenPlugin(CommandPlugin):
         grab_fn: Callable[[], Any] | None = None,
         verify_scroll: bool = False,
         sleep_fn: Callable[[float], None] = time.sleep,
+        safety_gate: SafetyGate | None = None,
     ) -> None:
         self._guard = guard
         self._scroll_fn = scroll_fn
         self._grab_fn = grab_fn
         self._verify_scroll = bool(verify_scroll)
         self._sleep = sleep_fn
+        self._safety_gate = safety_gate if safety_gate is not None else SafetyGate()
+        self._last_scroll: tuple[str, int] | None = None
         self._spec = CommandSpec(
             name="scroll_screen",
-            description="Scroll the currently focused window up or down.",
+            description="Scroll the currently focused window up or down (supports 'again' / 'a little more').",
             risk=RiskLevel.SAFE,
             parameters={
                 "direction": "'down' (default) or 'up'.",
                 "amount": "Integer scroll steps from 1 to 10 (default 3).",
+                "repeat": "Optional 'same' or 'half' to repeat the previous scroll.",
                 "x": "Optional integer 0-1000 coordinate to place cursor before scrolling (defaults to recentering if cursor is on an edge/sidebar).",
                 "y": "Optional integer 0-1000 coordinate to place cursor before scrolling (defaults to recentering if cursor is on an edge/sidebar).",
             },
-            examples=["scroll down", "scroll up"],
+            examples=["scroll down", "scroll down a lot", "again", "a little more"],
         )
 
     @property
     def spec(self) -> CommandSpec:
         return self._spec
+
+    @staticmethod
+    def _parse_scroll_amount(token: str | None) -> int:
+        if not token:
+            return 3
+        low = " ".join(token.strip().lower().split())
+        if low in ("a little", "slightly"):
+            return 1
+        if low in ("a lot", "far"):
+            return 7
+        try:
+            return max(1, min(10, int(low)))
+        except ValueError:
+            return 3
 
     @property
     def patterns(self) -> list[CommandPattern]:
@@ -921,10 +1060,23 @@ class ScrollScreenPlugin(CommandPlugin):
                 regex=_SCROLL_RE,
                 extractor=lambda m: {
                     "direction": m.group(1),
-                    "amount": int(m.group(2)) if m.group(2) else 3,
+                    "amount": self._parse_scroll_amount(m.group(2)),
                 },
-            )
+            ),
+            CommandPattern(
+                regex=_SCROLL_HALF_REPEAT_RE,
+                extractor=lambda _m: {"repeat": "half"},
+            ),
+            CommandPattern(
+                regex=_SCROLL_REPEAT_RE,
+                extractor=lambda _m: {"repeat": "same"},
+            ),
         ]
+
+    def can_handle_direct(self, args: dict[str, Any]) -> bool:
+        if "repeat" in args:
+            return self._last_scroll is not None
+        return True
 
     def execute(self, args: dict[str, Any]) -> CommandResult:
         if not self._guard.enabled:
@@ -932,11 +1084,39 @@ class ScrollScreenPlugin(CommandPlugin):
                 success=False,
                 spoken_response="Screen clicks and typing are currently disabled in the tray menu, sir.",
             )
-        direction = str(args.get("direction") or "down").strip().lower()
-        try:
-            amount = max(1, min(10, int(args.get("amount", 3))))
-        except (TypeError, ValueError):
-            amount = 3
+        if self._guard.guide_mode:
+            return CommandResult(
+                success=False,
+                spoken_response="Guide mode is active (annotations only — no input sent), sir.",
+                data={"guide_mode": True, "blocked_by_guide_mode": True},
+            )
+        repeat_mode = str(args.get("repeat") or "").strip().lower()
+        if repeat_mode in ("same", "half"):
+            if self._last_scroll is None:
+                return CommandResult(
+                    success=False,
+                    spoken_response="There's no previous scroll to repeat yet, sir.",
+                )
+            prev_dir, prev_amt = self._last_scroll
+            direction = prev_dir
+            amount = prev_amt if repeat_mode == "same" else max(1, prev_amt // 2)
+        else:
+            direction = str(args.get("direction") or "down").strip().lower()
+            try:
+                amount = max(1, min(10, int(args.get("amount", 3))))
+            except (TypeError, ValueError):
+                amount = 3
+        verdict = self._safety_gate.check_foreground()
+        if verdict.outcome == "block":
+            return CommandResult(
+                success=False,
+                spoken_response=f"Blocked for safety: {verdict.reason}, sir.",
+                data={
+                    "blocked_by_safety_gate": True,
+                    "reason": verdict.reason,
+                    "category": verdict.category,
+                },
+            )
         tx: float | None = None
         ty: float | None = None
         if args.get("x") not in (None, "") and args.get("y") not in (None, ""):
@@ -970,6 +1150,7 @@ class ScrollScreenPlugin(CommandPlugin):
         except Exception as exc:
             logger.warning("scroll_screen failed: %s", exc)
             return CommandResult(success=False, spoken_response="I couldn't scroll right now, sir.")
+        self._last_scroll = (direction, amount)
         data: dict[str, Any] = {"direction": direction, "amount": amount}
         if self._verify_scroll and before_img is not None:
             try:
@@ -1015,9 +1196,11 @@ class PressKeyPlugin(CommandPlugin):
         self,
         guard: UIAutomationGuard,
         press_fn: Callable[[str], None] = win32_press_key,
+        safety_gate: SafetyGate | None = None,
     ) -> None:
         self._guard = guard
         self._press_fn = press_fn
+        self._safety_gate = safety_gate if safety_gate is not None else SafetyGate()
         self._spec = CommandSpec(
             name="press_key",
             description="Press a keyboard key or shortcut combo (e.g. 'enter', 'escape', 'ctrl+c', 'ctrl+t', 'alt+tab', 'win+d').",
@@ -1046,6 +1229,12 @@ class PressKeyPlugin(CommandPlugin):
         raw_keys = str(args.get("keys") or "").strip()
         if not raw_keys:
             return CommandResult(success=False, spoken_response="Which key should I press, sir?")
+        if self._guard.guide_mode:
+            return CommandResult(
+                success=False,
+                spoken_response="Guide mode is active (annotations only — no input sent), sir.",
+                data={"guide_mode": True, "blocked_by_guide_mode": True},
+            )
 
         combo = _normalize_combo(raw_keys)
         if combo in ALWAYS_BLOCKED_COMBOS:
@@ -1053,7 +1242,20 @@ class PressKeyPlugin(CommandPlugin):
                 success=False,
                 spoken_response="That key combination is permanently blocked for safety, sir.",
             )
-        if combo in CONFIRM_KEY_COMBOS and args.get("confirmed") is not True:
+        verdict = self._safety_gate.check_hotkey(
+            combo, confirmed=(args.get("confirmed") is True)
+        )
+        if verdict.outcome == "block":
+            return CommandResult(
+                success=False,
+                spoken_response=f"Blocked for safety: {verdict.reason}, sir.",
+                data={
+                    "blocked_by_safety_gate": True,
+                    "reason": verdict.reason,
+                    "category": verdict.category,
+                },
+            )
+        if verdict.outcome == "confirm" or (combo in CONFIRM_KEY_COMBOS and args.get("confirmed") is not True):
             prompt = f"Shall I press {raw_keys}, sir?"
             return CommandResult(
                 success=False,
@@ -1165,12 +1367,14 @@ class ClickUIElementPlugin(CommandPlugin):
         click_fn: Callable[[float, float, str, bool], None] = win32_click,
         on_click_visual: Callable[[float, float], None] | None = None,
         on_highlight_visual: Callable[[float, float, float, float], None] | None = None,
+        safety_gate: SafetyGate | None = None,
     ) -> None:
         self._guard = guard
         self._locator = locator
         self._click_fn = click_fn
         self._on_click_visual = on_click_visual
         self._on_highlight_visual = on_highlight_visual
+        self._safety_gate = safety_gate if safety_gate is not None else SafetyGate()
         self._spec = CommandSpec(
             name="click_ui_element",
             description=(
@@ -1276,6 +1480,60 @@ class ClickUIElementPlugin(CommandPlugin):
                 },
             )
 
+        if self._guard.guide_mode:
+            half_w = max(18.0, float(best.width) / 2.0)
+            half_h = max(18.0, float(best.height) / 2.0)
+            if self._on_highlight_visual is not None:
+                emit_highlight_visual(
+                    self._on_highlight_visual,
+                    max(0.0, best.x - half_w),
+                    max(0.0, best.y - half_h),
+                    min(1000.0, best.x + half_w),
+                    min(1000.0, best.y + half_h),
+                    shape="arrow",
+                    label=best.name,
+                )
+            elif self._on_click_visual is not None:
+                emit_click_visual(self._on_click_visual, best.x, best.y, best.name)
+            return CommandResult(
+                success=True,
+                spoken_response=f"Guide mode: highlighted {best.name} without clicking, sir.",
+                data={
+                    "guide_mode": True,
+                    "x": best.x,
+                    "y": best.y,
+                    "matched_name": best.name,
+                    "control_type": best.control_type,
+                    "window": best.window_title,
+                    "button": button,
+                    "other_matches": [m.name for m in matches[1:4]],
+                },
+            )
+        verdict = self._safety_gate.check_click(
+            best.name, confirmed=(args.get("confirmed") is True)
+        )
+        if verdict.outcome == "block":
+            return CommandResult(
+                success=False,
+                spoken_response=f"Blocked for safety: {verdict.reason}, sir.",
+                data={
+                    "blocked_by_safety_gate": True,
+                    "reason": verdict.reason,
+                    "category": verdict.category,
+                },
+            )
+        if verdict.outcome == "confirm":
+            prompt = f"Shall I proceed with {verdict.reason}, sir?"
+            return CommandResult(
+                success=False,
+                spoken_response=prompt,
+                data={
+                    "needs_confirmation": True,
+                    "prompt": prompt,
+                    "category": verdict.category,
+                    "instruction": "Ask the user for verbal confirmation first, then re-call click_ui_element with confirmed=true only if they say yes.",
+                },
+            )
         if self._guard.dry_run:
             half_w = max(16.0, float(best.width) / 2.0)
             half_h = max(16.0, float(best.height) / 2.0)
@@ -1347,6 +1605,7 @@ class ClickMarkPlugin(CommandPlugin):
         ocr_engine: Any = None,
         browser_cdp: Any = None,
         locator: Any = None,
+        safety_gate: SafetyGate | None = None,
     ) -> None:
         self._guard = guard
         self._marks = mark_registry
@@ -1356,6 +1615,7 @@ class ClickMarkPlugin(CommandPlugin):
         self._ocr = ocr_engine
         self._browser_cdp = browser_cdp
         self._locator = locator
+        self._safety_gate = safety_gate if safety_gate is not None else SafetyGate()
         self._spec = CommandSpec(
             name="click_mark",
             description=(
@@ -1536,6 +1796,57 @@ class ClickMarkPlugin(CommandPlugin):
                     "instruction": "Ask the user for verbal confirmation first, then re-call click_mark with confirmed=true only if they say yes.",
                 },
             )
+        if self._guard.guide_mode:
+            if self._on_highlight_visual is not None:
+                emit_highlight_visual(
+                    self._on_highlight_visual,
+                    mark.left,
+                    mark.top,
+                    mark.right,
+                    mark.bottom,
+                    shape="circle",
+                    label=mark.name,
+                )
+            elif self._on_click_visual is not None:
+                emit_click_visual(self._on_click_visual, mark.x, mark.y, mark.name)
+            return CommandResult(
+                success=True,
+                spoken_response=f"Guide mode: highlighted {mark.name} without clicking, sir.",
+                data={
+                    "guide_mode": True,
+                    "mark_id": mark.id,
+                    "x": mark.x,
+                    "y": mark.y,
+                    "name": mark.name,
+                    "control_type": mark.control_type,
+                    "window": mark.window_title,
+                    "button": button,
+                    "auto_corrected": auto_corrected,
+                },
+            )
+        verdict = self._safety_gate.check_click(mark.name, confirmed=confirmed)
+        if verdict.outcome == "block":
+            return CommandResult(
+                success=False,
+                spoken_response=f"Blocked for safety: {verdict.reason}, sir.",
+                data={
+                    "blocked_by_safety_gate": True,
+                    "reason": verdict.reason,
+                    "category": verdict.category,
+                },
+            )
+        if verdict.outcome == "confirm":
+            prompt = f"Shall I proceed with {verdict.reason}, sir?"
+            return CommandResult(
+                success=False,
+                spoken_response=prompt,
+                data={
+                    "needs_confirmation": True,
+                    "prompt": prompt,
+                    "category": verdict.category,
+                    "instruction": "Ask the user for verbal confirmation first, then re-call click_mark with confirmed=true only if they say yes.",
+                },
+            )
         if self._guard.dry_run:
             if self._on_highlight_visual is not None:
                 self._on_highlight_visual(mark.left, mark.top, mark.right, mark.bottom)
@@ -1633,27 +1944,30 @@ class HighlightScreenPlugin(CommandPlugin):
         mark_registry: MarkRegistry | None = None,
         locator: UIElementLocator | None = None,
         on_highlight_visual: Callable[[float, float, float, float], None] | None = None,
+        on_clear_visual: Callable[[], None] | None = None,
     ) -> None:
         self._marks = mark_registry
         self._locator = locator
         self._on_highlight_visual = on_highlight_visual
+        self._on_clear_visual = on_clear_visual
         self._spec = CommandSpec(
             name="highlight_screen",
             description=(
                 "Show the user where an option, button, chat, or area is by drawing a glowing "
-                "click-through spotlight box, circle, or arrow on screen WITHOUT clicking it ('Show Me' mode)."
+                "click-through spotlight box, circle, arrow, or platter on screen WITHOUT clicking it ('Guide / Show Me' mode)."
             ),
             risk=RiskLevel.SAFE,
             parameters={
+                "action": "Optional 'clear' to clear existing screen annotations.",
                 "mark_id": "Optional integer Set-of-Mark badge number from the latest screenshot.",
                 "name": "Optional visible UI element label to locate via Windows UI Automation.",
                 "window": "Optional window title filter when searching by name.",
                 "x": "Optional fallback horizontal coordinate 0-1000.",
                 "y": "Optional fallback vertical coordinate 0-1000.",
-                "shape": "'box' (default), 'circle', or 'arrow' to draw on screen.",
+                "shape": "'box' (default), 'circle', 'arrow', or 'platter' to draw on screen.",
                 "label": "Optional short callout caption to display on the highlight.",
             },
-            examples=["show me the Settings button", "point to mark 5"],
+            examples=["show me where Export is", "circle the Settings button", "clear annotations"],
         )
 
     @property
@@ -1662,9 +1976,29 @@ class HighlightScreenPlugin(CommandPlugin):
 
     @property
     def patterns(self) -> list[CommandPattern]:
-        return []
+        return [
+            CommandPattern(
+                regex=_CLEAR_ANNOTATIONS_RE,
+                extractor=lambda _m: {"action": "clear"},
+            ),
+            CommandPattern(
+                regex=_GUIDE_HIGHLIGHT_RE,
+                extractor=lambda m: {
+                    "name": m.group(1).strip(),
+                    "shape": "circle" if m.group(0).strip().lower().startswith("circle") else "arrow",
+                },
+            ),
+        ]
 
     def execute(self, args: dict[str, Any]) -> CommandResult:
+        if str(args.get("action") or "").strip().lower() == "clear":
+            if self._on_clear_visual is not None:
+                self._on_clear_visual()
+            return CommandResult(
+                success=True,
+                spoken_response="Cleared all screen annotations, sir.",
+                data={"cleared": True},
+            )
         left: float | None = None
         top: float | None = None
         right: float | None = None
@@ -1745,7 +2079,7 @@ class HighlightScreenPlugin(CommandPlugin):
             )
 
         shape = str(args.get("shape") or "box").strip().lower()
-        if shape not in ("box", "circle", "arrow"):
+        if shape not in ("box", "circle", "arrow", "platter"):
             shape = "box"
         callout_label = str(args.get("label") or "").strip()
         if self._on_highlight_visual is not None:
@@ -1783,11 +2117,13 @@ class RunUIStepsPlugin(CommandPlugin):
         registry_getter: Callable[[], Any],
         takeover_monitor: Any = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        enforce_look_guard: bool = False,
     ) -> None:
         self._guard = guard
         self._registry_getter = registry_getter
         self._takeover_monitor = takeover_monitor
         self._sleep = sleep_fn
+        self._enforce_look_guard = bool(enforce_look_guard)
         self._spec = CommandSpec(
             name="run_ui_steps",
             description=(
@@ -1884,6 +2220,15 @@ class RunUIStepsPlugin(CommandPlugin):
                     spoken_response=f"Step {idx + 1} args must be an object, sir.",
                 )
             normalized.append((tool_name, dict(step_args)))
+
+        look_guard_note = ""
+        if self._enforce_look_guard:
+            from jarvis.vision.action_guard import up_to_next_look
+
+            trimmed_dicts, look_guard_note = up_to_next_look(
+                [{"tool": t, "args": a} for t, a in normalized]
+            )
+            normalized = [(str(d["tool"]), dict(d.get("args") or {})) for d in trimmed_dicts]
 
         registry = self._registry_getter()
         top_confirmed = args.get("confirmed") is True
@@ -2041,6 +2386,8 @@ class RunUIStepsPlugin(CommandPlugin):
         }
         if self._guard.dry_run:
             out_data["dry_run"] = True
+        if look_guard_note:
+            out_data["look_guard_note"] = look_guard_note
         if last_click is not None:
             out_data["x"], out_data["y"] = last_click
         prefix = "Dry-run preview: " if self._guard.dry_run else ""

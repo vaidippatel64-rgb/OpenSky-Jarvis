@@ -120,6 +120,7 @@ def create_default_registry(
     stark_lab_plugin=None,
     on_click_visual=None,
     on_highlight_visual=None,
+    on_clear_visual=None,
     on_show_explainer=None,
     takeover_monitor=None,
     google_client=None,
@@ -217,6 +218,7 @@ def create_default_registry(
     from jarvis.memory.learner import LearningStore
     from jarvis.memory.routines import RoutineStore
     from jarvis.memory.store import MemoryStore
+    from jarvis.security.safety_gate import DisplayFrameFence, SafetyGate
     from jarvis.services.focus_guard import FocusGuardService
     from jarvis.services.lecture_recorder import LectureRecorder
     from jarvis.services.missions import MissionRunner, MissionStore
@@ -241,8 +243,15 @@ def create_default_registry(
     routines = routine_store or RoutineStore(mem_root)
     recorder = demo_recorder or DemoRecorder()
     reminders = reminder_manager or ReminderManager(mem_root / "reminders.json")
-    guard = ui_guard or UIAutomationGuard(enabled=config.safety.allow_ui_automation)
-    locator = ui_locator or UIElementLocator()
+    guard = ui_guard or UIAutomationGuard(
+        enabled=config.safety.allow_ui_automation,
+        guide_mode=config.safety.guide_mode,
+    )
+    safety_gate = SafetyGate(enabled=config.safety.safety_gate_enabled)
+    frame_fence = DisplayFrameFence()
+    locator = ui_locator or UIElementLocator(
+        use_out_of_process=config.safety.use_out_of_process_uia
+    )
     marks = mark_registry or MarkRegistry()
     ocr = ocr_engine or ScreenOCREngine()
     dict_state = dictation_state or DictationState()
@@ -362,6 +371,7 @@ def create_default_registry(
             mark_registry=marks,
             locator=locator,
             on_highlight_visual=on_highlight_visual,
+            on_clear_visual=on_clear_visual,
         )
     )
     registry.register(
@@ -373,6 +383,7 @@ def create_default_registry(
             ocr_engine=ocr,
             browser_cdp=cdp_client,
             locator=locator,
+            safety_gate=safety_gate,
         )
     )
     registry.register(
@@ -381,6 +392,7 @@ def create_default_registry(
             locator,
             on_click_visual=on_click_visual,
             on_highlight_visual=on_highlight_visual,
+            safety_gate=safety_gate,
         )
     )
     registry.register(
@@ -388,11 +400,12 @@ def create_default_registry(
             guard,
             on_click_visual=on_click_visual,
             on_highlight_visual=on_highlight_visual,
+            safety_gate=safety_gate,
         )
     )
-    registry.register(TypeTextPlugin(guard))
-    registry.register(ScrollScreenPlugin(guard, verify_scroll=True))
-    registry.register(PressKeyPlugin(guard))
+    registry.register(TypeTextPlugin(guard, safety_gate=safety_gate))
+    registry.register(ScrollScreenPlugin(guard, verify_scroll=True, safety_gate=safety_gate))
+    registry.register(PressKeyPlugin(guard, safety_gate=safety_gate))
     registry.register(
         RunUIStepsPlugin(
             guard,
@@ -418,6 +431,9 @@ def create_default_registry(
         openrouter_base_url=config.gemini_live.openrouter_base_url,
         openrouter_model=config.gemini_live.openrouter_model,
         openrouter_api_key_env=config.gemini_live.openrouter_api_key_env,
+        stream_dsl=config.gemini_live.stream_dsl,
+        safety_gate=safety_gate,
+        frame_fence=frame_fence,
     )
     registry.register(DoScreenTaskPlugin(v_agent))
     registry.register(WatchDemoPlugin(recorder, learner))
