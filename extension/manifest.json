@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Jarvis Browser Bridge",
+  "version": "1.0.0",
+  "description": "Optional localhost-only bridge letting Jarvis read tabs and perform safe DOM actions in Brave or Chrome without CDP launch flags.",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1:8766/*",
+    "http://*/*",
+    "https://*/*"
+  ],
+  "action": {
+    "default_title": "Jarvis Browser Bridge"
+  },
+  "background": {
+    "service_worker": "background.js"
+  }
+}

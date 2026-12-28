@@ -1,0 +1,146 @@
+# Copy this file to config.yaml (personal config.yaml is gitignored).
+mode: auto
+gemini_live:
+  model: gemini-4-live
+  voice: Charon
+  language_code: en-GB
+  idle_disconnect_seconds: 45.0
+  screen_share_enabled: false
+  screen_grid_overlay: true
+  screen_fps_interval_seconds: 1.5
+  screen_max_width: 1280
+  screen_jpeg_quality: 75
+  rapid_mode: true
+  vad_silence_ms: 380
+  vad_prefix_padding_ms: 80
+  screen_delta_threshold: 3.2
+  slim_toolset: true
+  vision_model: gemini-3.5-flash-lite
+  cdp_port: 9222
+  vision_thinking_budget: 1024
+  local_thinking_fallback: true
+  vision_provider: auto
+  openrouter_base_url: https://openrouter.ai/api/v1
+  openrouter_model: google/gemini-2.5-flash
+  openrouter_api_key_env: OPENROUTER_API_KEY
+memory:
+  dir: memory
+  profile_file: PROFILE.md
+  vault_dir: ''
+screen_memory:
+  enabled: false
+  interval_seconds: 10.0
+  retention_days: 7
+  save_thumbnails: true
+phone_remote:
+  enabled: false
+  host: 0.0.0.0
+  port: 8765
+  pin: ''
+voice_id:
+  enabled: false
+  threshold: 0.38
+  model_path: models/voice_id/wespeaker_en_voxceleb_CAM++_LM.onnx
+  voiceprint_path: models/voice_id/owner_voiceprint.npy
+google:
+  credentials_path: secrets/google_credentials.json
+  token_path: secrets/google_token.json
+mic:
+  device: null
+wakeword:
+  model: hey_jarvis_v0.1
+  threshold: 0.38
+  cooldown_seconds: 1.5
+stt:
+  engine: hybrid
+  language: en-IN
+  google_timeout_seconds: 4.0
+  model: base.en
+  compute_type: int8
+  silence_duration_seconds: 0.85
+  min_speech_seconds: 0.3
+  max_record_seconds: 12.0
+  followup_seconds: 5.0
+  confirm_seconds: 7.0
+  vad_threshold: 0.35
+  energy_threshold: 0.008
+  beam_size: 1
+  initial_prompt: 'Voice commands for Jarvis: open Notepad, open YouTube, open Settings,
+    open Chrome, open Edge, open VS Code, open Calculator, open File Explorer, open
+    Spotify, play music on YouTube, search Google, volume up, volume down, mute, unmute,
+    pause, next track, close app, battery status, take a screenshot, lock screen.'
+tts:
+  engine: kokoro
+  voice: bm_george
+  lang: en-gb
+  speed: 1.05
+  fallback_sapi: true
+  models_dir: models/kokoro
+ollama:
+  base_url: http://127.0.0.1:11434
+  model: qwen2.5:3b
+  deep_model: qwen3.5:9b
+  auto_escalate_deep: true
+  provider: ollama
+  openai_base_url: ''
+  openai_model: ''
+  openai_api_key_env: OPENAI_API_KEY
+  timeout_seconds: 15.0
+  keep_alive: 15m
+  history_turns: 4
+  history_ttl_seconds: 120
+ui:
+  orb_size: 72
+  position: null
+  hotkey: Ctrl+Alt+Space
+  chimes_enabled: true
+  persona: jarvis
+  language_mode: en
+stark_lab:
+  hud_hotkey: Ctrl+Alt+H
+  hand_gestures_enabled: false
+  face_shield_enabled: false
+  auto_lock_on_snooper: false
+  away_pause_seconds: 120.0
+  sound_pack: stark
+safety:
+  confirm_close_app: true
+  allow_power_commands: false
+  allow_ui_automation: true
+  mouse_override_abort: false
+apps:
+  notepad: notepad.exe
+  calculator: calc.exe
+  chrome: chrome
+  google chrome: chrome
+  edge: msedge
+  microsoft edge: msedge
+  explorer: explorer.exe
+  file explorer: explorer.exe
+  vscode: code
+  vs code: code
+  visual studio code: code
+  terminal: wt.exe
+  powershell: powershell.exe
+  paint: mspaint.exe
+  task manager: taskmgr.exe
+  settings: 'ms-settings:'
+  windows settings: 'ms-settings:'
+  system settings: 'ms-settings:'
+  control panel: control.exe
+  camera: 'microsoft.windows.camera:'
+  clock: 'ms-clock:'
+  store: 'ms-windows-store:'
+  microsoft store: 'ms-windows-store:'
+  snipping tool: 'ms-screenclip:'
+  cmd: cmd.exe
+  command prompt: cmd.exe
+  word: winword
+  excel: excel
+  powerpoint: powerpnt
+  spotify: spotify
+  discord: discord
+  whatsapp: 'whatsapp:'
+  brave: brave
+  brave browser: brave
+  firefox: firefox
