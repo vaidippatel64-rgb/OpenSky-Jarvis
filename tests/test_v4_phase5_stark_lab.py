@@ -194,3 +194,21 @@ def test_camera_snapshot_look_at_camera_english_lock_and_hand_landmarker() -> No
         assert svc._detect_landmarks(blank) is None
         assert svc._mp_mode == "tasks"
         svc._close_detector()
+
+
+def test_camera_snapshot_jpeg_works_without_cv2_and_preserves_rgb(monkeypatch) -> None:
+    import io
+    import sys
+
+    import numpy as np
+    from PIL import Image
+
+    monkeypatch.setitem(sys.modules, "cv2", None)
+    blue_bgr = np.zeros((40, 60, 3), dtype=np.uint8)
+    blue_bgr[:, :, 0] = 255  # BGR pure blue
+    hub = CameraHub(frame_source=lambda: blue_bgr)
+    jpg = hub.capture_snapshot_jpeg(max_width=40, quality=90)
+    assert jpg.startswith(b"\xff\xd8") and len(jpg) > 100
+    decoded = Image.open(io.BytesIO(jpg))
+    r, g, b = decoded.getpixel((decoded.width // 2, decoded.height // 2))
+    assert b > r + 150 and b > g + 150

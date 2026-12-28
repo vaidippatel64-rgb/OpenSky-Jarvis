@@ -160,7 +160,10 @@ class CameraHub:
             if self._frame_source is not None:
                 frame = self._frame_source()
             else:
-                import cv2
+                try:
+                    import cv2
+                except ImportError:
+                    return b""
 
                 cap = cv2.VideoCapture(self._camera_index)
                 try:
@@ -180,11 +183,18 @@ class CameraHub:
         if frame is None:
             return b""
         try:
-            import cv2
+            import numpy as np
             from PIL import Image
 
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            img = Image.fromarray(rgb)
+            if isinstance(frame, Image.Image):
+                img = frame.convert("RGB")
+            else:
+                arr = np.asarray(frame)
+                if arr.ndim == 3 and arr.shape[2] >= 3:
+                    arr = np.ascontiguousarray(arr[:, :, 2::-1])
+                img = Image.fromarray(arr)
+                if img.mode not in ("RGB", "L"):
+                    img = img.convert("RGB")
             if max_width > 0 and img.width > max_width:
                 ratio = max_width / float(img.width)
                 img = img.resize((max_width, max(1, int(round(img.height * ratio)))), Image.Resampling.LANCZOS)

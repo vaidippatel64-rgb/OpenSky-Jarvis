@@ -45,7 +45,19 @@ def test_normalize_utterance_strips_wake_prefix_and_punctuation() -> None:
     assert normalize_utterance("Could you turn down the volume please?") == "turn down the volume"
 
 
-def test_default_registry_matches_every_starter_command() -> None:
+def test_default_registry_matches_every_starter_command(monkeypatch) -> None:
+    monkeypatch.setattr(
+        "jarvis.commands.apps.discover_start_apps",
+        lambda: {
+            "visual studio code": r"shell:AppsFolder\Microsoft.VisualStudioCode",
+            "brave": r"shell:AppsFolder\Brave.Brave",
+            "microsoft edge": r"shell:AppsFolder\MSEdge",
+            "notepad": r"shell:AppsFolder\Microsoft.WindowsNotepad",
+            "control panel": r"shell:AppsFolder\Microsoft.Windows.ControlPanel",
+        },
+    )
+    monkeypatch.setattr("jarvis.commands.apps.discover_start_menu_apps", lambda: {})
+    monkeypatch.setattr("jarvis.commands.apps.discover_registry_app_paths", lambda: {})
     reg = create_default_registry(JarvisConfig())
 
     cases = [
